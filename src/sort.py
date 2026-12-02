@@ -2,6 +2,7 @@
 from __future__ import print_function
 import numpy as np
 from filterpy.kalman import KalmanFilter
+from scipy.optimize import linear_sum_assignment
 
 
 def iou(bb_test, bb_gt):
@@ -9,12 +10,17 @@ def iou(bb_test, bb_gt):
     yy1 = np.maximum(bb_test[1], bb_gt[1])
     xx2 = np.minimum(bb_test[2], bb_gt[2])
     yy2 = np.minimum(bb_test[3], bb_gt[3])
-    w = np.maximum(0., xx2 - xx1)
-    h = np.maximum(0., yy2 - yy1)
+    w = np.maximum(0.0, xx2 - xx1)
+    h = np.maximum(0.0, yy2 - yy1)
     wh = w * h
-    o = wh / ((bb_test[2]-bb_test[0]) * (bb_test[3]-bb_test[1]) +
-              (bb_gt[2]-bb_gt[0]) * (bb_gt[3]-bb_gt[1]) - wh)
-    return o
+    denom = (
+        (bb_test[2] - bb_test[0]) * (bb_test[3] - bb_test[1])
+        + (bb_gt[2] - bb_gt[0]) * (bb_gt[3] - bb_gt[1])
+        - wh
+    )
+    if denom <= 0.0:
+        return 0.0
+    return float(wh / denom)
 
 
 class KalmanBoxTracker:
@@ -70,12 +76,12 @@ class KalmanBoxTracker:
 
     @staticmethod
     def convert_bbox_to_z(bbox):
-        w = bbox[2] - bbox[0]
-        h = bbox[3] - bbox[1]
-        x = bbox[0] + w/2.
-        y = bbox[1] + h/2.
+        w = max(float(bbox[2] - bbox[0]), 1e-6)
+        h = max(float(bbox[3] - bbox[1]), 1e-6)
+        x = bbox[0] + w / 2.0
+        y = bbox[1] + h / 2.0
         s = w * h
-        r = w / float(h)
+        r = w / h
         return np.array([x, y, s, r]).reshape((4, 1))
 
     @staticmethod
@@ -118,9 +124,10 @@ class Sort:
             dets, trks, self.iou_threshold)
 
         for t, trk in enumerate(self.trackers):
-            if t not in unmatched_trks:
+            if t not in unmatched_trks and len(matched) > 0:
                 d = matched[np.where(matched[:, 1] == t)[0], 0]
-                trk.update(dets[d[0], :])
+                if len(d) > 0:
+                    trk.update(dets[d[0], :])
 
         for i in unmatched_dets:
             trk = KalmanBoxTracker(dets[i, :])
@@ -142,24 +149,32 @@ class Sort:
 
 
 def associate_detections_to_trackers(detections, trackers, iou_threshold=0.3):
-    if len(trackers) == 0:
-        return np.empty((0, 2), dtype=int), np.arange(len(detections)), np.empty((0), dtype=int)
+    if len(trackers) == 0 or len(detections) == 0:
+        return (
+            np.empty((0, 2), dtype=int),
+            np.arange(len(detections), dtype=int),
+            np.arange(len(trackers), dtype=int),
+        )
 
     iou_matrix = np.zeros((len(detections), len(trackers)), dtype=np.float32)
     for d, det in enumerate(detections):
         for t, trk in enumerate(trackers):
             iou_matrix[d, t] = iou(det, trk)
 
+    row_ind, col_ind = linear_sum_assignment(-iou_matrix)
+
     matched_indices = []
-    for d in range(len(detections)):
-        best_trk = np.argmax(iou_matrix[d])
-        if iou_matrix[d, best_trk] >= iou_threshold:
-            matched_indices.append([d, best_trk])
+    for d, t in zip(row_ind, col_ind):
+        if iou_matrix[d, t] >= iou_threshold:
+            matched_indices.append([int(d), int(t)])
 
-    matched_indices = np.array(matched_indices)
-    unmatched_detections = np.setdiff1d(np.arange(len(
-        detections)), matched_indices[:, 0]) if matched_indices.size else np.arange(len(detections))
-    unmatched_trackers = np.setdiff1d(np.arange(len(
-        trackers)), matched_indices[:, 1]) if matched_indices.size else np.arange(len(trackers))
+    if matched_indices:
+        matched_arr = np.array(matched_indices, dtype=int)
+        unmatched_detections = np.setdiff1d(np.arange(len(detections)), matched_arr[:, 0])
+        unmatched_trackers = np.setdiff1d(np.arange(len(trackers)), matched_arr[:, 1])
+    else:
+        matched_arr = np.empty((0, 2), dtype=int)
+        unmatched_detections = np.arange(len(detections), dtype=int)
+        unmatched_trackers = np.arange(len(trackers), dtype=int)
 
-    return matched_indices, unmatched_detections, unmatched_trackers
+    return matched_arr, unmatched_detections, unmatched_trackers

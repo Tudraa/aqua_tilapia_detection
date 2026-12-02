@@ -3,3 +3,6 @@ numpy
 ultralytics
 roboflow
 matplotlib
+pandas
+scipy
+filterpy
